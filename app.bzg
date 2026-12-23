@@ -1,10 +1,110 @@
 include("lib/http.bzg");
 
 var server = http(443);
-var peer1 = -1;
-var peer2 = -1;
+var MAX_PEERS = 5;
 
-server.get = function (path, request) {
+// Dynamic participant state arrays (replaces fixed peer1/peer2 slots)
+var peerList = [];
+var inCallList = [];
+var camOffList = [];
+var micMutedList = [];
+
+function findPeerIndex(clientId) {
+    var n = sizeof(peerList);
+    for (var i = 0; i < n; i++) {
+        if (peerList[i] == clientId) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function removePeerAt(idx) {
+    var nextPeers = [];
+    var nextInCall = [];
+    var nextCamOff = [];
+    var nextMicMuted = [];
+    var n = sizeof(peerList);
+    var k = 0;
+
+    for (var i = 0; i < n; i++) {
+        if (i != idx) {
+            nextPeers[k] = peerList[i];
+            nextInCall[k] = inCallList[i];
+            nextCamOff[k] = camOffList[i];
+            nextMicMuted[k] = micMutedList[i];
+            k = k + 1;
+        }
+    }
+
+    peerList = nextPeers;
+    inCallList = nextInCall;
+    camOffList = nextCamOff;
+    micMutedList = nextMicMuted;
+}
+
+function buildPeersArrayJson(excludeId) {
+    var out = "[";
+    var first = 1;
+    var n = sizeof(peerList);
+    for (var i = 0; i < n; i++) {
+        var id = peerList[i];
+        if (id != excludeId) {
+            if (first == 0) {
+                out = out + ",";
+            }
+            out = out + "\"" + id + "\"";
+            first = 0;
+        }
+    }
+    out = out + "]";
+    return out;
+}
+
+function buildFlaggedPeersJson(flagList) {
+    var out = "[";
+    var first = 1;
+    var n = sizeof(peerList);
+    for (var i = 0; i < n; i++) {
+        if (flagList[i] == 1) {
+            if (first == 0) {
+                out = out + ",";
+            }
+            out = out + "\"" + peerList[i] + "\"";
+            first = 0;
+        }
+    }
+    out = out + "]";
+    return out;
+}
+
+function buildStatePayload(eventType, clientId) {
+    var total = sizeof(peerList);
+    var allPeersJson = buildPeersArrayJson(-1);
+    var activeJson = buildFlaggedPeersJson(inCallList);
+    var camOffJson = buildFlaggedPeersJson(camOffList);
+    var micMutedJson = buildFlaggedPeersJson(micMutedList);
+    return "{\"type\":\"" + eventType + "\",\"peerId\":\"" + clientId + "\",\"peers\":" + allPeersJson + ",\"activePeers\":" + activeJson + ",\"camOffPeers\":" + camOffJson + ",\"micMutedPeers\":" + micMutedJson + ",\"count\":" + total + ",\"maxPeers\":" + MAX_PEERS + "}";
+}
+
+function broadcastExcept(excludeId, payloadJson) {
+    var n = sizeof(peerList);
+    for (var i = 0; i < n; i++) {
+        var id = peerList[i];
+        if (id != excludeId) {
+            server.send(id, payloadJson);
+        }
+    }
+}
+
+function broadcastAll(payloadJson) {
+    var n = sizeof(peerList);
+    for (var i = 0; i < n; i++) {
+        server.send(peerList[i], payloadJson);
+    }
+}
+
+server.get = function (path) {
     if (path == "/") {
         server.addHeader("Cache-Control: no-store");
         server.sendFile("public/index.html");
@@ -13,46 +113,118 @@ server.get = function (path, request) {
     }
 };
 
+// Reading a missing key is a BSL runtime error, so check for it first.
+function getField(obj, key) {
+    if (regex("\"" + key + "\":", stringifyJSON(obj)) == "") {
+        return null;
+    }
+    return obj[key];
+}
+
 server.onConnect = function (clientId, path) {
     if (path != "/signal") {
         server.send(clientId, "invalid-path");
-    } else if (peer1 == -1) {
-        peer1 = clientId;
-        if (peer2 == -1) {
-            server.send(peer1, "waiting");
-        } else {
-            server.send(peer1, "ready");
-            server.send(peer2, "offer");
-        }
-    } else if (peer2 == -1) {
-        peer2 = clientId;
-        server.send(peer2, "ready");
-        server.send(peer1, "offer");
-    } else {
-        server.send(clientId, "full");
+        return;
     }
+
+    if (sizeof(peerList) >= MAX_PEERS) {
+        server.send(clientId, "full");
+        return;
+    }
+
+    var idx = sizeof(peerList);
+    peerList[idx] = clientId;
+    inCallList[idx] = 0;
+    camOffList[idx] = 0;
+    micMutedList[idx] = 0;
+
+    server.send(clientId, buildStatePayload("welcome", clientId));
+    broadcastExcept(clientId, buildStatePayload("peer-joined", clientId));
 };
 
 server.onData = function (message, clientId) {
-    if (clientId == peer1 && peer2 != -1) {
-        server.send(peer2, message);
-    } else if (clientId == peer2 && peer1 != -1) {
-        server.send(peer1, message);
+    var idx = findPeerIndex(clientId);
+    if (idx == -1) {
+        return;
+    }
+
+    // Invalid JSON makes parseJSON return null.
+    // Note: msg.type is BSL's built-in type name, not the JSON "type" key.
+    var msg = parseJSON(message);
+    if (msg.type != "object") {
+        return;
+    }
+
+    msg.from = "" + clientId;
+    var msgType = getField(msg, "type");
+
+    if (msgType == "join-call") {
+        inCallList[idx] = 1;
+        camOffList[idx] = 0;
+        micMutedList[idx] = 0;
+        broadcastAll(buildStatePayload("call-joined", clientId));
+        return;
+    }
+
+    if (msgType == "leave-call") {
+        inCallList[idx] = 0;
+        camOffList[idx] = 0;
+        micMutedList[idx] = 0;
+        broadcastAll(buildStatePayload("call-left", clientId));
+        return;
+    }
+
+    if (msgType == "media-state") {
+        var camOffVal = getField(msg, "camOff");
+        if (camOffVal.type != "null") {
+            if (camOffVal == 1) {
+                camOffList[idx] = 1;
+            } else {
+                camOffList[idx] = 0;
+            }
+        }
+        var micMutedVal = getField(msg, "micMuted");
+        if (micMutedVal.type != "null") {
+            if (micMutedVal == 1) {
+                micMutedList[idx] = 1;
+            } else {
+                micMutedList[idx] = 0;
+            }
+        }
+        broadcastExcept(clientId, stringifyJSON(msg));
+        return;
+    }
+
+    if (msgType == "chat") {
+        broadcastAll(stringifyJSON(msg));
+        return;
+    }
+
+    var target = getField(msg, "to");
+
+    // In BSL "0" == null is true, so test the type or member 0 is skipped.
+    if (target.type != "null") {
+        var targetStr = "" + target;
+        var outJson = stringifyJSON(msg);
+        var n = sizeof(peerList);
+        for (var i = 0; i < n; i++) {
+            var peerId = peerList[i];
+            if (("" + peerId) == targetStr) {
+                server.send(peerId, outJson);
+                return;
+            }
+        }
     }
 };
 
 server.onDisconnect = function (clientId) {
-    if (clientId == peer1) {
-        peer1 = -1;
-        if (peer2 != -1) {
-            server.send(peer2, "peer-left");
-        }
-    } else if (clientId == peer2) {
-        peer2 = -1;
-        if (peer1 != -1) {
-            server.send(peer1, "peer-left");
-        }
+    var idx = findPeerIndex(clientId);
+    if (idx == -1) {
+        return;
     }
+
+    removePeerAt(idx);
+    broadcastExcept(clientId, buildStatePayload("peer-left", clientId));
 };
 
 if (server.enableTLS("cert/cert.pem", "cert/key.pem") == -1) {
